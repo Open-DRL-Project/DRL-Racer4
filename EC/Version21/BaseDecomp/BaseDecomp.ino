@@ -5,6 +5,7 @@
 #include <SAMD_SafeFlashStorage.h>
 #include <SPI.h>
 #include <cstdint>
+#include <stdarg.h>
 #include <drl-max7456.h>
 
 #include "DANMsger.h"
@@ -12,6 +13,7 @@
 
 #define VERSION 21
 
+#define OSD_LOS_PIN 10
 #define OSD_CS 19
 #define FLASH_CS 42
 #define BUZZER_PIN 53
@@ -43,6 +45,8 @@
 // | `0x20012B6C`    | SERCOM1 | `0x40003400` | 115200 |
 // | `0x20012CF0`    | SERCOM3 | `0x41014000` | 115200 |
 
+// Flash Address = 0x00063090 + (RAM Address − 0x20000000)
+
 // Flash Structs (V21)
 // FlASH ADR  | REASON                | PAGE SIZE | ADR IN RAM
 // 0x00038000 | System Channel        | 1         | 0x20011EF4
@@ -64,7 +68,7 @@
 // 0x00024000 | TelemetryBlackBoxMode | 1         | 0x20011FB4
 // 0x0002A000 | TelemWhileDisarmed    | 1         | 0x20011EDC
 // 0x00054000 | TelemUseFcValues      | 1         | 0x200120BC
-// 0x0004E000 | CameraType            | 1         | 0x2001205C //Camera Smt?
+// 0x0004E000 | CameraType            | 1         | 0x2001205C
 // 0x00052000 | UNKNOWN6              | 1         | 0x20011E7C
 // 0x00034000 | UNKNOWN7              | 1         | 0x20011F9C
 // 0x00050000 | UNKNOWN8              | 1         | 0x20011E64
@@ -74,6 +78,60 @@
 //  2001202C, POLL FC ARM
 //  200120A4, EC BLACKBOX
 //  20011FCC, StorageDefaultsSet
+
+struct DiagnosticsEntry {
+  uint8_t status;
+  char Errormsg[64];
+};
+
+DiagnosticsEntry OSDDiag[3] = {{0, "OK"}, {1, "OSD COM FAIL"}, {1, "OSD LOS"}}; //DONE
+
+DiagnosticsEntry CTLDiag[4] = {
+    {0, "OK"}, {1, "CTL COM FAIL"}, {0, "CTL OVERCUR"}, {0, "CTL UNDERCUR"}};
+
+DiagnosticsEntry VTXDiag[3] = {
+    {0, "OK"}, {0, "VTX OVERCUR"}, {0, "VTX UNDERCUR"}}; //DONE
+
+DiagnosticsEntry FCDiag[7] = {
+    {0, "OK"},         {1, "FC COM FAIL"},       {0, "FC BAD FW"},
+    {0, "FC NO SBUS"}, {0, "FC ANGLE MISMATCH"}, {0, "FC NO GYRO"},
+    {0, "FC WARNING"}};
+
+DiagnosticsEntry LEDCDiag[3] = {
+    {0, "OK"}, {1, "LEDC COM FAIL"}, {1, "LEDC BAD FW"}};
+
+DiagnosticsEntry IMUDiag[2] = {{0, "OK"}, {1, "IMU COM FAIL"}};
+
+DiagnosticsEntry CamDiag[2] = {{0, "OK"}, {1, "CAM NO CON"}};
+
+DiagnosticsEntry IRCDiag[6] = {{0, "OK"},
+                               {1, "IRC COM FAIL"},
+                               {0, "IRC BAD FW"},
+                               {0, "IRC ARM1 UNDERCUR"},
+                               {0, "IRC ARM2 UNDERCUR"},
+                               {0, "IRC SPINE UNDERCUR"}};
+
+DiagnosticsEntry BaroDiag[2] = {{0, "OK"}, {1, "BARO COM FAIL"}};
+
+DiagnosticsEntry MMCDiag[3] = {{0, "OK"}, {0, "MMC COM FAIL"}, {1, "MMC BAD FW"}};
+
+DiagnosticsEntry FCM_ADCDiag[2] = {{0, "OK"}, {1, "FCM ADC COM FAIL"}};
+
+DiagnosticsEntry VBATDiag[2] = {{0, "OK"}, {1, "VBAT FAULT"}};
+
+DiagnosticsEntry V12Diag[2] = {{0, "OK"}, {1, "12V FAULT"}};
+
+DiagnosticsEntry PDB_ADC[2] = {{0, "OK"}, {1, "PDB ADC COM FAIL"}};
+
+DiagnosticsEntry QSPIDiag[3] = {{0, "OK"}, {1, "QSPI COM FAIL"}, {1, "QSPI MNT FAIL"}}; //DONE
+
+DiagnosticsEntry EPROMDiag[2] = {{0, "OK"}, {1, "EEPROM COM FAIL"}};
+
+DiagnosticsEntry RuncamDiag[2] = {{0, "OK"}, {1, "RUNCAM COM FAIL"}}; 
+
+DiagnosticsEntry SECDiag[2] = {{0, "OK"}, {1, "SEC COM FAIL"}}; 
+
+DiagnosticsEntry AngleDiag[3] = {{0, "OK"}, {0, "SM ANGLE"}, {0, "LG ANGLE"}};
 
 enum DRONE_MODE { UNKNOWN, DISARMED, ARMED, KILLED, REVIVED, FAILSAFED };
 
@@ -163,6 +221,7 @@ int g_OSDDisplayVolts;
 int g_OSDFontApplied;
 int g_LastOSDUpdateTime = 0;
 int g_OSDNeedToDisplayWarnings = 0;
+char g_CurrentDiagFault[32];
 int g_lastOSDDebugMode = 0;
 float g_OSDVoltage;
 
@@ -260,27 +319,41 @@ void PrintWithMillisLog(String input) {
   Serial.println(input);
 }
 
+void PrintWithMillisLog(const char* format, ...) {
+  char textBuffer[80];
+  int len = snprintf(textBuffer, sizeof(textBuffer), "%lu: ", millis());
+
+  if (len > 0 && len < (int)sizeof(textBuffer)) {
+    va_list args;
+    va_start(args, format);
+    vsnprintf(textBuffer + len, sizeof(textBuffer) - len, format, args);
+    va_end(args);
+  }
+
+  Serial.println(textBuffer);
+}
+
 int SETUART3MUX(int target) {
   if (g_CurrentMuxSet == target)
     return 0;
   uint32_t pin2State = 0;
   switch (target) {
-  case 0:
+  case 0: // LEDC
     g_CurrentMuxSet = 0;
     digitalWrite(3, LOW);
     pin2State = 0;
     break;
-  case 1:
+  case 1: // CAM
     g_CurrentMuxSet = 1;
     digitalWrite(3, HIGH);
     pin2State = 0;
     break;
-  case 2:
+  case 2: // IRC
     g_CurrentMuxSet = 2;
     digitalWrite(3, LOW);
     pin2State = 1;
     break;
-  case 3:
+  case 3: // TES
     g_CurrentMuxSet = 3;
     digitalWrite(3, HIGH);
     pin2State = 1;
@@ -429,7 +502,7 @@ void OSDInit() {
   delay(20);
 
   Serial.println(F("Initializing OSD..."));
-  osd.init(OSD_CS);
+  OSDDiag[1].status = osd.init(OSD_CS);
 
   osd.DetectAndSetVideoType();
 
@@ -546,7 +619,7 @@ void SetupLogHeaders() {
         "telemetryRcChannelData[3],telemetryRcChannelData[4],telemetryRcChan"));
 }
 
-// DONE (mostly)
+
 void FlashInit() {
 
   if (!flash.begin()) {
@@ -559,6 +632,9 @@ void FlashInit() {
 
   if (!fatfs.begin(&flash)) {
     Serial.println(F("Error, failed to mount newly formatted filesystem!"));
+    QSPIDiag[2].status = 1;
+  } else {
+    QSPIDiag[2].status = 0;
   }
 
   Serial.println(F("Deleting old Logs"));
@@ -571,6 +647,7 @@ void FlashInit() {
   if (!CurrentFile) {
     Serial.println(F("Error, failed to open " F_LOG " for writing!"));
   } else {
+    QSPIDiag[1].status = 0;
     Serial.println(F("Opened file " F_LOG " for writing/appending..."));
     g_logFileOpened = true;
   }
@@ -1230,20 +1307,123 @@ void IRCUpdate() {
   }
 }
 
+byte CheckDiagEntry(DiagnosticsEntry *StartingEntry, int count, int showOnOSD) {
+  uint8_t CurrentBlockStat;
+  DiagnosticsEntry *pDVar2;
+  DiagnosticsEntry *CurrentEntry;
+  char *ErrorText;
+
+  pDVar2 = StartingEntry;
+  do {
+    if (CurrentEntry == StartingEntry + count) {
+      return 0;
+    }
+    CurrentBlockStat = CurrentEntry->status;
+    pDVar2 = CurrentEntry + 1;
+  } while (CurrentBlockStat == 0);
+  ErrorText = CurrentEntry->Errormsg;
+  PrintWithMillisLog("Diagnostics Fault Found: %s", ErrorText);
+  if (showOnOSD != 0) {
+    snprintf(g_CurrentDiagFault, 0x20, "%s", ErrorText);
+    // FUN_000069c4(ErrorText);
+    g_OSDNeedToDisplayWarnings = 1;
+  }
+  return CurrentBlockStat;
+}
+
+int CheckDiags(int param_1, int showOnOSD) {
+  char cVar1;
+  int iVar2;
+  int iVar3;
+  int iVar4;
+  int iVar5;
+  int iVar6;
+  int iVar7;
+  int iVar8;
+  int iVar9;
+  int iVar10;
+  int iVar11;
+  String puVar12;
+
+  Serial.println(F("Diagnostics: Generating Fault Report..."));
+  iVar2 = CheckDiagEntry(OSDDiag, 3, showOnOSD);
+  if ((iVar2 != 1) || (param_1 == 0)) {
+    iVar3 = CheckDiagEntry(CTLDiag, 4, showOnOSD);
+    if ((iVar2 + iVar3 == 0) || (param_1 == 0)) {
+      iVar4 = CheckDiagEntry(VTXDiag, 3, showOnOSD);
+      iVar4 = iVar2 + iVar3 + iVar4;
+      if ((iVar4 == 0) || (param_1 == 0)) {
+        iVar2 = CheckDiagEntry(FCDiag, 7, showOnOSD);
+        iVar4 = iVar4 + iVar2;
+        if ((iVar4 == 0) || (param_1 == 0)) {
+          iVar2 = CheckDiagEntry(LEDCDiag, 3, showOnOSD);
+          iVar4 = iVar4 + iVar2;
+          if ((iVar4 == 0) || (param_1 == 0)) {
+            iVar2 = CheckDiagEntry(IMUDiag, 2, showOnOSD);
+            iVar4 = iVar4 + iVar2;
+            if ((iVar4 == 0) || (param_1 == 0)) {
+              iVar2 = CheckDiagEntry(CamDiag, 2, showOnOSD);
+              iVar4 = iVar4 + iVar2;
+              if ((iVar4 == 0) || (param_1 == 0)) {
+                iVar2 = CheckDiagEntry(IRCDiag, 6, showOnOSD);
+                iVar4 = iVar4 + iVar2;
+                if ((iVar4 == 0) || (param_1 == 0)) {
+                  iVar2 = CheckDiagEntry(BaroDiag, 2, showOnOSD);
+                  if (iVar4 + iVar2 == 0) {
+                    Serial.println(F("Diagnostics: No Faults"));
+                    strcpy(g_CurrentDiagFault, "OK");
+                    // FUN_000069c4(PTR_s_OK_0001e48f + 4_0000688c);
+                    g_OSDNeedToDisplayWarnings = 1;
+                    cVar1 = '\0';
+                    goto LAB_0000682a;
+                  }
+                  if (param_1 == 0) {
+                    Serial.println(F("Diagnostics: Main Faults Found"));
+                    iVar2 = CheckDiagEntry(MMCDiag, 3, 0);
+                    iVar3 = CheckDiagEntry(FCM_ADCDiag, 2, 0);
+                    iVar4 = CheckDiagEntry(VBATDiag, 2, 0);
+                    iVar5 = CheckDiagEntry(V12Diag, 2, 0);
+                    iVar6 = CheckDiagEntry(PDB_ADC, 2, 0);
+                    iVar7 = CheckDiagEntry(QSPIDiag, 3, 0);
+                    iVar8 = CheckDiagEntry(EPROMDiag, 2, 0);
+                    iVar9 = CheckDiagEntry(RuncamDiag, 2, 0);
+                    iVar10 = CheckDiagEntry(SECDiag, 2, 0);
+                    iVar11 = CheckDiagEntry(AngleDiag, 3, 0);
+                    puVar12 = F("Diagnostics: No Secondary Faults");
+                    if (iVar11 + iVar2 + iVar3 + iVar4 + iVar5 + iVar6 + iVar7 +
+                            iVar8 + iVar9 + iVar10 !=
+                        0) {
+                      puVar12 = F("Diagnostics: Secondary Faults Found");
+                    }
+                    iVar2 = Serial.println(puVar12);
+                    return iVar2;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  cVar1 = -1;
+LAB_0000682a:
+  return (int)cVar1;
+}
 // STUB
 void DiagnosticsTimoutChecks() {
+  int iVar4;
+
   if (g_diagnosticsChecked == 0) {
     int CurrentTime = millis();
     if (g_DiagnosticsPreChecktime <=
         (CurrentTime - g_LastDiagnosticsUpdateTime)) {
       Serial.println(F("Diagnostics: Reached Pre-Check Time"));
       g_LastDiagnosticsUpdateTime = CurrentTime;
-      /*
-      iVar4 = FUN_000066c4(1,0);
+      iVar4 = CheckDiags(1, 0);
       if (iVar4 == 0) {
         g_DiagnosticsInitCheckTime = 0;
       }
-      */
     }
     if (g_DiagnosticsInitCheckTime <=
         (CurrentTime - g_DiagnosticsStartUpTime)) {
@@ -1251,15 +1431,44 @@ void DiagnosticsTimoutChecks() {
       g_diagnosticsChecked = 1;
       g_DiagnosticsStartUpTime = CurrentTime;
       g_diagnosticsChecked = 1;
-      // FUN_000066c4(1,1);
+      CheckDiags(1, 1);
     }
   }
+}
+
+void CheckOSDLos() {
+  int iVar2;
+  uint8_t bVar3;
+
+  iVar2 = digitalRead(10);
+  if (iVar2 == 0) {
+    /*
+    if (*DAT_000086d4 != '\0') {
+      *DAT_000086d4 = '\0';
+      if (*DAT_000086dc != '\0') {
+        FUN_00006924(0x10);
+      }
+    }*/
+    bVar3 = 0;
+  } else {
+    /*
+    if (*DAT_000086d4 == '\0') {
+      *DAT_000086d4 = '\x01';
+      if (*DAT_000086dc != '\0') {
+        FUN_00006924(0xf);
+      }
+    }*/
+    bVar3 = 1;
+  }
+  OSDDiag[2].status = bVar3;
+  return;
 }
 
 void UpdateOSD() {
   if (g_OSDDisabled != 0) {
     return;
   }
+  CheckOSDLos();
   char TextBuffer[20];
   int CurrentTime = millis();
   int OSDDebugNumber = g_OSDDebugMode;
@@ -1276,9 +1485,10 @@ void UpdateOSD() {
     Serial.println(F("OSD: Displaying Warnings"));
     g_OSDNeedToDisplayWarnings = 0;
     memset(TextBuffer, 0, 20);
+
+    snprintf(TextBuffer, 20, "%s", g_CurrentDiagFault);
     /*
-    snprintf(TextBuffer,20,"%s",DAT_0000895c);
-    int res = FUN_000198bc(DAT_0000895c,"NOT OK");
+    int res = FUN_000198bc(currentDiagFault,"OK");
     if (res == 0) {
       uVar10 = 3;
     }
@@ -1440,11 +1650,8 @@ void UpdateOSD() {
   }
 }
 
-//This might be a shortcut? needs double checking
-void AskForTelemPacketByType(uint8_t Type) {
-  sendMSPRequest(Type);
-}
-
+// This might be a shortcut? needs double checking
+void AskForTelemPacketByType(uint8_t Type) { sendMSPRequest(Type); }
 
 void sendMSPRequest(uint8_t cmd) {
   uint8_t size = 0;
@@ -1621,7 +1828,6 @@ void DanUPDATE() {
   }
   CTMDANMsger.SendPendingDanMsgs();
   MMCDANMsger.SendPendingDanMsgs();
-  
   LEDCDANMsger.SendPendingDanMsgs();
   /*
   IRCDANMsger.SendPendingDanMsgs();
@@ -1651,7 +1857,7 @@ void DanUPDATE() {
   */
 }
 
-void PeridoicFlashLog() {
+void PeridoicFlashLog() { // TODO: this is unperf, need to fix that
 
   int CurrentTime = millis();
   int LastTick = g_FlashLogLastTick;
